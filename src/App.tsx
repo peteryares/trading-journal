@@ -1,55 +1,83 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ImagePlus, Plus, Search, Trash2, X } from 'lucide-react';
-import { Entry, getAll, remove, save } from './db';
+import type { Session } from '@supabase/supabase-js';
+import { ImagePlus, LogOut, Plus, Search, Trash2, X } from 'lucide-react';
+import {
+  Entry,
+  EntryPatch,
+  createEntry,
+  deleteEntry,
+  listEntries,
+  removeImages,
+  signedUrls,
+  updateEntry,
+  uploadImage,
+} from './db';
+import { supabase } from './supabase';
+import Login from './Login';
 
-const today = () => new Date().toLocaleDateString('en-CA'); // local YYYY-MM-DD
-
-function newEntry(): Entry {
-  const now = Date.now();
-  return {
-    id: crypto.randomUUID(),
-    date: today(),
-    title: '',
-    symbol: '',
-    side: '',
-    outcome: '',
-    notes: '',
-    images: [],
-    createdAt: now,
-    updatedAt: now,
-  };
-}
-
-function readImage(file: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(r.result as string);
-    r.onerror = () => reject(r.error);
-    r.readAsDataURL(file);
-  });
-}
+type Status = 'idle' | 'saving' | 'saved' | 'error';
 
 function formatDate(d: string) {
   return new Date(d + 'T00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+const errMsg = (e: unknown) => (e instanceof Error ? e.message : String((e as { message?: string })?.message ?? e));
+
 export default function App() {
+  // undefined = still checking, null = signed out
+  const [session, setSession] = useState<Session | null | undefined>(undefined);
+
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
+    return () => sub.subscription.unsubscribe();
+  }, []);
+
+  if (session === undefined) return null;
+  if (!session) return <Login />;
+  // key: a different account gets a fresh journal
+  return <Journal key={session.user.id} userId={session.user.id} email={session.user.email ?? ''} />;
+}
+
+function Journal({ userId, email }: { userId: string; email: string }) {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [viewer, setViewer] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [status, setStatus] = useState<Status>('idle');
+  const [uploading, setUploading] = useState(0);
+  const [urls, setUrls] = useState<Record<string, string>>({});
   const fileInput = useRef<HTMLInputElement>(null);
 
+  // Latest entries, readable from async code without stale closures
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+
+  // Typing is saved ~0.6s after the last keystroke, not on every key
+  const pending = useRef<Record<string, EntryPatch>>({});
+  const timers = useRef<Record<string, number>>({});
+
   useEffect(() => {
-    getAll().then((all) => {
-      setEntries(all);
-      setLoaded(true);
-    });
+    listEntries()
+      .then(setEntries)
+      .catch((e) => setLoadError(errMsg(e)))
+      .finally(() => setLoaded(true));
   }, []);
 
+  // Warn before closing the tab if something hasn't been saved yet
+  useEffect(() => {
+    const onUnload = (ev: BeforeUnloadEvent) => {
+      if (Object.keys(pending.current).length || uploading) ev.preventDefault();
+    };
+    window.addEventListener('beforeunload', onUnload);
+    return () => window.removeEventListener('beforeunload', onUnload);
+  }, [uploading]);
+
   const sorted = useMemo(
-    () => [...entries].sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt),
+    () =>
+      [...entries].sort((a, b) => b.date.localeCompare(a.date) || b.created_at.localeCompare(a.created_at)),
     [entries],
   );
 
@@ -63,31 +91,87 @@ export default function App() {
 
   const selected = entries.find((e) => e.id === selectedId) ?? null;
 
-  function update(patch: Partial<Entry>) {
-    if (!selected) return;
-    const next = { ...selected, ...patch, updatedAt: Date.now() };
-    setEntries((list) => list.map((e) => (e.id === next.id ? next : e)));
-    save(next);
+  // Get viewable links for the open entry's screenshots
+  const imageKey = selected?.images.join('|') ?? '';
+  useEffect(() => {
+    const missing = selected?.images.filter((p) => !urls[p]) ?? [];
+    if (!missing.length) return;
+    signedUrls(missing)
+      .then((m) => setUrls((u) => ({ ...u, ...m })))
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected?.id, imageKey]);
+
+  function patchEntry(id: string, patch: EntryPatch) {
+    const list = entriesRef.current.map((e) => (e.id === id ? { ...e, ...patch } : e));
+    entriesRef.current = list;
+    setEntries(list);
+
+    pending.current[id] = { ...pending.current[id], ...patch };
+    clearTimeout(timers.current[id]);
+    setStatus('saving');
+    timers.current[id] = window.setTimeout(async () => {
+      const p = pending.current[id];
+      delete pending.current[id];
+      try {
+        await updateEntry(id, p);
+        setStatus(Object.keys(pending.current).length ? 'saving' : 'saved');
+      } catch {
+        pending.current[id] = { ...p, ...pending.current[id] }; // keep it, retry on next edit
+        setStatus('error');
+      }
+    }, 600);
   }
 
-  function create() {
-    const e = newEntry();
-    setEntries((list) => [e, ...list]);
-    setSelectedId(e.id);
-    save(e);
+  const update = (patch: EntryPatch) => selected && patchEntry(selected.id, patch);
+
+  async function create() {
+    try {
+      const e = await createEntry();
+      setEntries((list) => [e, ...list]);
+      setSelectedId(e.id);
+      setStatus('idle');
+    } catch (e) {
+      alert("Couldn't create the entry: " + errMsg(e));
+    }
   }
 
-  function del() {
+  async function del() {
     if (!selected || !confirm('Delete this entry?')) return;
-    remove(selected.id);
-    setEntries((list) => list.filter((e) => e.id !== selected.id));
-    setSelectedId(null);
+    const entry = selected;
+    clearTimeout(timers.current[entry.id]);
+    delete pending.current[entry.id];
+    try {
+      await deleteEntry(entry);
+      setEntries((list) => list.filter((e) => e.id !== entry.id));
+      setSelectedId(null);
+    } catch (e) {
+      alert("Couldn't delete the entry: " + errMsg(e));
+    }
   }
 
   async function addImages(files: Blob[]) {
     if (!selected || files.length === 0) return;
-    const urls = await Promise.all(files.map(readImage));
-    update({ images: [...selected.images, ...urls] });
+    const id = selected.id;
+    setUploading((n) => n + files.length);
+    for (const file of files) {
+      try {
+        const { path, blob } = await uploadImage(userId, file);
+        setUrls((u) => ({ ...u, [path]: URL.createObjectURL(blob) }));
+        const current = entriesRef.current.find((e) => e.id === id);
+        if (current) patchEntry(id, { images: [...current.images, path] });
+      } catch (e) {
+        alert("Couldn't upload the image: " + errMsg(e));
+      } finally {
+        setUploading((n) => n - 1);
+      }
+    }
+  }
+
+  function removeImage(path: string) {
+    if (!selected) return;
+    patchEntry(selected.id, { images: selected.images.filter((p) => p !== path) });
+    removeImages([path]).catch(() => {});
   }
 
   // Paste a screenshot anywhere while an entry is open.
@@ -113,6 +197,8 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  const statusText = { idle: 'Saved', saving: 'Saving…', saved: 'Saved', error: 'Not saved — check your connection' }[status];
+
   return (
     <div className={`app ${selected ? 'editing' : ''}`}>
       <aside className="sidebar">
@@ -126,6 +212,12 @@ export default function App() {
           <Search size={15} />
           <input placeholder="Search entries" value={query} onChange={(e) => setQuery(e.target.value)} />
         </label>
+        <div className="account">
+          <span title={email}>{email}</span>
+          <button className="btn ghost" onClick={() => supabase.auth.signOut()}>
+            <LogOut size={15} /> Log out
+          </button>
+        </div>
         <ul className="list">
           {filtered.map((e) => (
             <li key={e.id}>
@@ -144,7 +236,13 @@ export default function App() {
               </button>
             </li>
           ))}
-          {loaded && filtered.length === 0 && (
+          {!loaded && <li className="empty-list">Loading…</li>}
+          {loadError && (
+            <li className="empty-list error">
+              Couldn't load your journal: {loadError}. Has <code>supabase/setup.sql</code> been run?
+            </li>
+          )}
+          {loaded && !loadError && filtered.length === 0 && (
             <li className="empty-list">{query ? 'No matches.' : 'No entries yet.'}</li>
           )}
         </ul>
@@ -164,7 +262,7 @@ export default function App() {
               <button className="btn ghost back" onClick={() => setSelectedId(null)}>
                 ← Back
               </button>
-              <span className="saved">Saved automatically</span>
+              <span className={`saved ${status === 'error' ? 'error' : ''}`}>{statusText}</span>
               <button className="btn ghost danger" onClick={del}>
                 <Trash2 size={16} /> Delete
               </button>
@@ -180,7 +278,7 @@ export default function App() {
             <div className="fields">
               <label>
                 Date
-                <input type="date" value={selected.date} onChange={(e) => update({ date: e.target.value })} />
+                <input type="date" value={selected.date} onChange={(e) => e.target.value && update({ date: e.target.value })} />
               </label>
               <label>
                 Pair / Symbol
@@ -245,22 +343,27 @@ export default function App() {
                   addImages(Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/')));
                 }}
               >
-                {selected.images.length === 0 ? (
+                {selected.images.length === 0 && !uploading ? (
                   <p className="hint">
                     Paste a screenshot with <kbd>Ctrl</kbd>+<kbd>V</kbd>, drag one here, or click “Add image”.
                   </p>
                 ) : (
                   <div className="grid">
-                    {selected.images.map((src, i) => (
-                      <figure key={i}>
-                        <img src={src} alt={`Screenshot ${i + 1}`} onClick={() => setViewer(src)} />
-                        <button
-                          className="remove"
-                          title="Remove image"
-                          onClick={() => update({ images: selected.images.filter((_, j) => j !== i) })}
-                        >
+                    {selected.images.map((path, i) => (
+                      <figure key={path}>
+                        {urls[path] ? (
+                          <img src={urls[path]} alt={`Screenshot ${i + 1}`} onClick={() => setViewer(urls[path])} />
+                        ) : (
+                          <div className="img-loading" />
+                        )}
+                        <button className="remove" title="Remove image" onClick={() => removeImage(path)}>
                           <X size={14} />
                         </button>
+                      </figure>
+                    ))}
+                    {Array.from({ length: uploading }, (_, i) => (
+                      <figure key={`up-${i}`}>
+                        <div className="img-loading">Uploading…</div>
                       </figure>
                     ))}
                   </div>
