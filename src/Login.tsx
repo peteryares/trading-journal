@@ -18,9 +18,12 @@ export default function Login() {
   const signUp = async () => {
     if (!email || !password) return setMsg("Enter an email and password first.");
     setBusy(true);
-    const { error } = await supabase.auth.signUp({ email, password });
+    const { data, error } = await supabase.auth.signUp({ email, password });
     setBusy(false);
-    setMsg(error ? error.message : "Check your email to confirm your account.");
+    if (error) return setMsg(error.message);
+    // With "Confirm email" turned off, Supabase logs the new user straight in
+    // and App switches to the journal automatically.
+    if (!data.session) setMsg("Account created. Check your email to confirm it, then log in.");
   };
 
   return (
